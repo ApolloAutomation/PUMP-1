@@ -1,5 +1,5 @@
 substitutions:
-  version: "26.11.17.1-standalone-auto-refill"
+  version: "26.12.2.1-standalone-auto-refill"
 
 esphome:
   name: "${name}"
@@ -99,7 +99,12 @@ switch:
     name: "Pump"
     entity_category: ""
     disabled_by_default: false
+    # Extend replaces stock on_turn_on; restart safety loop
     on_turn_on:
+      - lambda: |-
+          id(pump_start_time) = millis();
+          id(safety_alert_active) = false;
+      - script.execute: pump_safety_check
       - script.execute: update_status
 
 binary_sensor:

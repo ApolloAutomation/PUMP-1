@@ -1,6 +1,6 @@
 substitutions:
   name: apollo-pump-1
-  version: "26.11.15.1"
+  version: "26.12.3.1"
   device_description: ${name} made by Apollo Automation - version ${version}.
   # Bluetooth Proxy switch state on a device with no stored preference yet
   # (first boot after this switch was added, or after a factory reset).
@@ -77,9 +77,10 @@ api:
       variables:
         seconds: int
       then:
-        - switch.turn_on: pump_control
-        - delay: !lambda 'return seconds * 1000;'
-        - switch.turn_off: pump_control
+        - script.execute:
+            id: run_pump_for
+            seconds: !lambda 'return seconds;'
+
     - action: run_pump_until_full
       then: 
         - script.execute: pumpUntilFull
@@ -103,6 +104,11 @@ globals:
     restore_value: no
     type: uint32_t
     initial_value: "0"
+  # Saved so reboots don't restart the countdown
+  - id: wet_elapsed_min
+    type: int
+    restore_value: yes
+    initial_value: '0'
 
 captive_portal:
 
@@ -134,10 +140,8 @@ button:
     icon: mdi:pump
     on_press:
       then:
-        - switch.turn_on: pump_control
-        - delay: !lambda 'return (int)id(pump_run_seconds).state * 1000;'
-        - switch.turn_off: pump_control
-      
+        - script.execute: run_pump_timed
+
   - platform: template
     name: "Run Pump Until Output Wet"
     id: run_pump_until_out_wet
@@ -367,6 +371,42 @@ number:
     unit_of_measurement: "s"
     restore_value: true
     mode: box
+  - platform: template
+    name: "Run Until Wet Every"
+    id: wet_every_minutes
+    icon: mdi:timer-sync
+    optimistic: true
+    min_value: 0
+    max_value: 7200
+    step: 1
+    initial_value: 0
+    unit_of_measurement: "min"
+    restore_value: true
+    mode: box
+    # Restart countdown on change; skip the partial minute
+    set_action:
+      - lambda: 'id(wet_elapsed_min) = -1;'
+
+# Run until output wet every N minutes (0 = off)
+interval:
+  - interval: 1min
+    startup_delay: 1min
+    then:
+      - lambda: |-
+          // Round like the web UI shows it
+          int every = (int) lrintf(id(wet_every_minutes).state);
+          if (every <= 0)
+            return;
+          if (id(wet_elapsed_min) < every)
+            id(wet_elapsed_min) += 1;
+          // Wait for running or pending manual runs
+          if (id(wet_elapsed_min) >= every && !id(pump_control).state && !id(run_pump_timed).is_running() &&
+              !id(run_pump_for).is_running()) {
+            id(wet_elapsed_min) = 0;
+            ESP_LOGI("schedule", "Run Until Wet Every: starting pump");
+            id(last_pump_action).publish_state("Scheduled Run");
+            id(pumpUntilFull).execute();
+          }
 
 sensor:
   - platform: internal_temperature
@@ -472,10 +512,20 @@ script:
                       blue: 0%
       - delay: 5s
       - light.turn_off: rgb_light
+  # Restart so a new press works after early stops
   - id: run_pump_timed
+    mode: restart
     then:
       - switch.turn_on: pump_control
       - delay: !lambda 'return (int)id(pump_run_seconds).state * 1000;'
+      - switch.turn_off: pump_control
+  - id: run_pump_for
+    mode: restart
+    parameters:
+      seconds: int
+    then:
+      - switch.turn_on: pump_control
+      - delay: !lambda 'return seconds * 1000;'
       - switch.turn_off: pump_control
   - id: pump_safety_check
     mode: restart

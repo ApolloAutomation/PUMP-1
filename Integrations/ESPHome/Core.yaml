@@ -77,9 +77,10 @@ api:
       variables:
         seconds: int
       then:
-        - switch.turn_on: pump_control
-        - delay: !lambda 'return seconds * 1000;'
-        - switch.turn_off: pump_control
+        - script.execute:
+            id: run_pump_for
+            seconds: !lambda 'return seconds;'
+
     - action: run_pump_until_full
       then: 
         - script.execute: pumpUntilFull
@@ -399,7 +400,8 @@ interval:
           if (id(wet_elapsed_min) < every)
             id(wet_elapsed_min) += 1;
           // Wait for running or pending manual runs
-          if (id(wet_elapsed_min) >= every && !id(pump_control).state && !id(run_pump_timed).is_running()) {
+          if (id(wet_elapsed_min) >= every && !id(pump_control).state && !id(run_pump_timed).is_running() &&
+              !id(run_pump_for).is_running()) {
             id(wet_elapsed_min) = 0;
             ESP_LOGI("schedule", "Run Until Wet Every: starting pump");
             id(last_pump_action).publish_state("Scheduled Run");
@@ -510,10 +512,20 @@ script:
                       blue: 0%
       - delay: 5s
       - light.turn_off: rgb_light
+  # Restart so a new press works after early stops
   - id: run_pump_timed
+    mode: restart
     then:
       - switch.turn_on: pump_control
       - delay: !lambda 'return (int)id(pump_run_seconds).state * 1000;'
+      - switch.turn_off: pump_control
+  - id: run_pump_for
+    mode: restart
+    parameters:
+      seconds: int
+    then:
+      - switch.turn_on: pump_control
+      - delay: !lambda 'return seconds * 1000;'
       - switch.turn_off: pump_control
   - id: pump_safety_check
     mode: restart

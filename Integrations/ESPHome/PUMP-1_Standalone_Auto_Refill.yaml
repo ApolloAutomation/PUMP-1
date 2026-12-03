@@ -1,0 +1,336 @@
+substitutions:
+  version: "26.12.3.1-standalone-auto-refill"
+
+esphome:
+  name: "${name}"
+  friendly_name: Apollo PUMP-1
+  comment: Standalone Auto Refill build
+  name_add_mac_suffix: true
+  platformio_options:
+    board_build.flash_mode: dio
+
+  on_boot:
+    - priority: 500
+      then:
+        - text_sensor.template.publish:
+            id: apollo_firmware_version
+            state: "${version}"
+    - priority: -200
+      then:
+        - delay: 2s
+        # Stock boot hooks done; allow refills
+        - lambda: |-
+            if (id(refill_in_progress)) {
+              id(refill_in_progress) = false;
+              if (++id(refill_interrupts) >= 3) {
+                ESP_LOGW("auto_refill", "Refill cut short by reboots; fault set");
+                id(refill_fault) = 3;
+              }
+              id(flush_refill_fault).execute();
+            }
+            id(boot_done) = true;
+        - script.execute: update_status
+        - script.execute: auto_refill_check
+
+  project:
+    name: "ApolloAutomation.PUMP-1"
+    version: "${version}"
+
+  min_version: 2026.10.0
+
+improv_serial:
+
+improv_ble:
+  authorizer: none
+
+# No update entity: stock firmware must not replace this build
+ota:
+  - platform: esphome
+    id: ota_esphome
+
+wifi:
+  on_connect:
+    - delay: 5s
+    - ble.disable:
+  on_disconnect:
+    - ble.enable:
+  # Never reboot for lost Wi-Fi; refills run offline
+  reboot_timeout: 0s
+  ap:
+    ssid: "Apollo PUMP-1 Hotspot"
+
+logger:
+
+packages:
+  core: !include Core.yaml
+
+api:
+  # Runs without Home Assistant; never reboot for it
+  reboot_timeout: 0s
+
+globals:
+  - id: refill_active
+    type: bool
+    restore_value: no
+    initial_value: "false"
+  - id: refill_start_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: "0"
+  # 0 none, 1 timeout, 2 sensors, 3 reboots
+  - id: refill_fault
+    type: int
+    restore_value: yes
+    initial_value: "0"
+  # Stop Pump pauses refills until tank fills
+  - id: refill_paused
+    type: bool
+    restore_value: yes
+    initial_value: "false"
+  # Detects refills cut short by reboots
+  - id: refill_in_progress
+    type: bool
+    restore_value: yes
+    initial_value: "false"
+  - id: refill_interrupts
+    type: int
+    restore_value: yes
+    initial_value: "0"
+  - id: sensor_mismatch_count
+    type: int
+    restore_value: no
+    initial_value: "0"
+  - id: boot_done
+    type: bool
+    restore_value: no
+    initial_value: "false"
+
+switch:
+  - id: !extend auto_refill
+    restore_mode: RESTORE_DEFAULT_ON
+    entity_category: ""
+    on_turn_on:
+      # Boot restore must keep a saved pause
+      - lambda: "if (id(boot_done)) id(refill_paused) = false;"
+      # Let the new state publish first
+      - delay: 1ms
+      - script.execute: auto_refill_check
+    on_turn_off:
+      - delay: 1ms
+      - if:
+          condition:
+            lambda: "return id(refill_active);"
+          then:
+            - lambda: "id(refill_active) = false;"
+            - switch.turn_off: pump_control
+      - script.execute: update_status
+
+  # Always in refill mode; presets fixed below
+  - id: !extend tank_refill_mode
+    internal: true
+    restore_mode: ALWAYS_ON
+    on_turn_on:
+      - logger.log: "Tank Refill Mode fixed on"
+    on_turn_off:
+      - logger.log: "Tank Refill Mode fixed on"
+  # Upper sensor always stops the pump in this build
+  - id: !extend stop_pump_when_full
+    internal: true
+    restore_mode: ALWAYS_ON
+  # Lower sensor must not block refills
+  - id: !extend stop_pump_when_dry
+    internal: true
+    restore_mode: ALWAYS_OFF
+  # Safety cutoff cannot be bypassed here
+  - id: !extend pump_safety_override
+    internal: true
+    restore_mode: ALWAYS_OFF
+
+  # Stock on_turn_on kept; on_turn_off replaced below
+  - id: !extend pump_control
+    name: "Pump"
+    entity_category: ""
+    disabled_by_default: false
+    on_turn_off:
+      - if:
+          condition:
+            lambda: "return id(pump_start_time) != 0;"
+          then:
+            - text_sensor.template.publish:
+                id: last_pump_action
+                state: "Pump Stopped"
+      - lambda: |-
+          id(pump_start_time) = 0;
+          id(safety_alert_active) = false;
+          if (id(refill_active) && !id(fulid_output_sensor).state &&
+              (millis() - id(refill_start_ms)) / 1000 > id(max_safe_run_time).state) {
+            ESP_LOGW("auto_refill", "Upper sensor not reached; fault set");
+            id(refill_fault) = 1;
+          }
+          if (id(refill_active) && id(fulid_output_sensor).state)
+            id(refill_interrupts) = 0;
+          if (id(refill_in_progress) || id(refill_fault)) {
+            id(refill_in_progress) = false;
+            id(flush_refill_fault).execute();
+          }
+          id(refill_active) = false;
+      - logger.log: "Pump turned off"
+      - script.execute: update_status
+
+binary_sensor:
+  - id: !extend fluid_input_sensor
+    name: "Lower Sensor"
+    # Both edges must hold 5s
+    filters:
+      - delayed_on_off: 5s
+    on_press:
+      - lambda: "id(refill_paused) = false;"
+    on_release:
+      - script.execute: auto_refill_check
+  - id: !extend fulid_output_sensor
+    name: "Upper Sensor"
+    # Wet stops at once; dry must hold 5s
+    filters:
+      - delayed_off: 5s
+    on_release:
+      - script.execute: auto_refill_check
+
+text_sensor:
+  - platform: template
+    name: "Refill Status"
+    id: refill_status
+    icon: mdi:information-outline
+
+button:
+  # Ignored during a refill so it can't cut it short
+  - id: !extend run_pump_button
+    on_press:
+      - if:
+          condition:
+            lambda: "return !id(refill_active);"
+          then:
+            - script.execute: run_pump_timed
+
+  - platform: template
+    name: "Stop Pump"
+    id: stop_pump_button
+    icon: mdi:stop
+    on_press:
+      - lambda: |-
+          if (id(refill_active)) {
+            id(refill_paused) = !id(fluid_input_sensor).state;
+            id(refill_active) = false;
+            id(refill_in_progress) = false;
+            id(flush_refill_fault).execute();
+          }
+      - script.stop: run_pump_timed
+      - switch.turn_off: pump_control
+      - script.execute: update_status
+
+  - platform: template
+    name: "Clear Fault"
+    id: clear_fault_button
+    icon: mdi:alert-remove-outline
+    on_press:
+      - lambda: |-
+          id(refill_fault) = 0;
+          id(refill_paused) = false;
+          id(refill_interrupts) = 0;
+          id(sensor_mismatch_count) = 0;
+      - script.execute: flush_refill_fault
+      - script.execute: auto_refill_check
+
+interval:
+  # Refill cutoff independent of stock timer
+  - interval: 1s
+    then:
+      - if:
+          condition:
+            lambda: |-
+              return id(refill_active) && id(pump_control).state &&
+                     (millis() - id(refill_start_ms)) / 1000 > id(max_safe_run_time).state;
+          then:
+            - logger.log: "Auto refill: Max Safe Run Time reached"
+            - switch.turn_off: pump_control
+      - script.execute: update_status
+  # Re-arm refills; flag upper wet with lower dry
+  - interval: 30s
+    then:
+      - lambda: |-
+          if (id(fulid_output_sensor).state && !id(fluid_input_sensor).state) {
+            if (++id(sensor_mismatch_count) >= 3 && !id(refill_fault)) {
+              ESP_LOGW("auto_refill", "Upper wet but lower dry; fault set");
+              id(refill_fault) = 2;
+              id(flush_refill_fault).execute();
+            }
+          } else {
+            id(sensor_mismatch_count) = 0;
+          }
+      - script.execute: auto_refill_check
+
+script:
+  - id: auto_refill_check
+    then:
+      - lambda: |-
+          if (id(refill_paused) && id(fluid_input_sensor).state) {
+            id(refill_paused) = false;
+            id(flush_refill_fault).execute();
+          }
+      - if:
+          condition:
+            lambda: |-
+              return id(boot_done) && id(auto_refill).state &&
+                     id(fluid_input_sensor).has_state() &&
+                     id(fulid_output_sensor).has_state() &&
+                     !id(refill_fault) && !id(refill_paused) &&
+                     !id(pump_control).state &&
+                     !id(run_pump_timed).is_running() &&
+                     !id(fluid_input_sensor).state &&
+                     !id(fulid_output_sensor).state;
+          then:
+            - logger.log: "Auto refill: lower sensor dry, starting pump"
+            - lambda: |-
+                id(refill_active) = true;
+                id(refill_start_ms) = millis();
+                id(refill_in_progress) = true;
+                id(flush_refill_fault).execute();
+            - text_sensor.template.publish:
+                id: last_pump_action
+                state: "Auto Refill Triggered"
+            - switch.turn_on: pump_control
+      - script.execute: update_status
+
+  # Commit refill state to flash now
+  - id: flush_refill_fault
+    mode: restart
+    then:
+      # Sync twice in case the globals save lags
+      - delay: 1500ms
+      - lambda: "global_preferences->sync();"
+      - delay: 1500ms
+      - lambda: "global_preferences->sync();"
+
+  - id: update_status
+    then:
+      - lambda: |-
+          std::string s;
+          if (id(refill_fault) == 1)
+            s = "Fault: Max Safe Run Time reached, press Clear Fault";
+          else if (id(refill_fault) == 2)
+            s = "Fault: upper wet but lower dry, check sensors, press Clear Fault";
+          else if (id(refill_fault) == 3)
+            s = "Fault: refill cut short by reboots, press Clear Fault";
+          else if (id(refill_active) && id(pump_control).state)
+            s = "Refilling";
+          else if (id(pump_control).state)
+            s = "Pump running (manual)";
+          else if (!id(auto_refill).state)
+            s = "Auto Refill off";
+          else if (id(refill_paused))
+            s = "Paused by Stop Pump until tank fills";
+          else if (!id(fluid_input_sensor).state && id(fulid_output_sensor).state)
+            s = "Check sensors: lower dry, upper wet";
+          else
+            s = "Idle";
+          if (id(refill_status).state != s)
+            id(refill_status).publish_state(s);
